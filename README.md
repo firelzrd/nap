@@ -1,169 +1,228 @@
 # Nap (Neural Adaptive Predictor) CPUIdle Governor
 
-A Linux kernel CPUIdle governor that predicts the distribution of the upcoming idle time with a small in-kernel neural network, learns online on every CPU, and picks the idle state that saves the most energy for a **budget of avoidable wakeup latency** you set.
+A Linux cpuidle governor for x86-64. Every time a CPU goes idle, Nap picks
+the idle state that costs the least **energy plus the wakeup delay a user's
+program would wait for**. The power profile sets how much a µs of waiting is
+worth. Nap needs no setup: it starts from the idle driver's own figures and
+learns on the running machine.
 
 <div align="center"><img width="416" height="369" alt="nap" src="https://github.com/user-attachments/assets/a2861a8d-15cf-4b0e-9c09-6c86001ebbb7" /></div>
 
-## Why Nap
+**v0.7.0** (2026-12-10) for Linux 6.12.
 
-`ladder`, `menu` and `teo` choose an idle state with fixed heuristics: they estimate how long the CPU will sleep and go as deep as that allows. None of them has an explicit objective for what a wrong choice costs the user. Going too deep costs wakeup latency; going too shallow costs energy. The only dial is the PM QoS limit, which is all or nothing.
+## At a glance
 
-Nap makes the trade explicit:
+![Nap against teo](doc/perf.svg)
 
-- **It optimises what the user feels.** The cost of going deeper than the idle deserved is the *avoidable wakeup latency*: the exit latency of the state entered minus that of the state that fits the idle. Nap chooses, for every idle, the state (and whether to stop the tick) that minimises `energy + λ · avoidable latency`.
-- **You set a budget, not a heuristic.** `budget_ppm` is the share of the wall-clock time a CPU may lose to avoidable wakeup latency. A per-CPU controller adapts λ to keep within it. A CPU that wakes rarely may take deep states with long exit latencies; one that wakes thousands of times a second is held to short ones.
-- **It predicts a distribution, not a number.** The network outputs `P(idle ≥ t)` on a fixed time grid (0.5 µs … 16.8 ms, one point per octave), so nothing in it depends on the idle-state table. Any machine's `target_residency` / `exit_latency` are read off the grid at run time.
-- **It learns, and what it learns can be kept.** Weights adapt online on every CPU. They can be dumped, loaded, averaged and restored across reboots (see [Keeping what it learned](#keeping-what-it-learned)).
+*Out of the box (no calibration), against `teo` on three machines. Top: the
+mean delay of a timer wakeup (`cyclictest`), alone and under a bursty load.
+Bottom: package power against `teo`.*
 
-### How it compares
+| | mean wakeup delay vs `teo` | power vs `teo` |
+|---|---|---|
+| `balanced` | 1.6–2.6× shorter (Zen 5 bursty: 13 % longer) | −10 % to +3 % |
+| `performance` | 1.0–5.2× shorter | 0 % to +7 % (Comet Lake-Y: timer +31 %, idle +58 %) |
 
-Measured on one machine (Ryzen 7 7840HS, 16 threads, idle states POLL / C1 / C2 / C3), on an idle desktop and six synthetic loads: *media* (60 Hz frame + audio timers), *game*, *interactive*, *build* (many short compiler processes), *I/O*, *mixed*. 12 s per cell, 2 rounds. `teo` and `menu` are recorded with a transparent wrapper governor and scored with the same definition of avoidable latency on every idle; Nap v0.6.0 (measured as a module build of the same source) reports the same quantity itself.
+## Install
 
-**Avoidable wakeup latency per idle (µs), and the share of CPU time lost to it (ppm)**
+Apply the patch to Linux 6.12.74, enable `CONFIG_CPU_IDLE_GOV_NAP=y` (GCC 12
+or later, or clang), and boot with `cpuidle.governor=nap`:
 
-| load | teo | menu | **Nap v0.6.0** (budget 4000 ppm) |
-|---|---|---|---|
-| idle | 73 / 18 068 | 75 / 12 597 | **10.8 / 3 196** |
-| media | 78 / 14 286 | 79 / 14 716 | **10.6 / 3 378** |
-| game | 100 / 20 102 | 100 / 18 646 | **10.9 / 3 510** |
-| interactive | 82 / 13 548 | 78 / 12 203 | **11.2 / 3 175** |
-| build | 25 / 33 416 | 30 / 32 758 | **3.6 / 4 776** |
-| I/O | 94 / 31 199 | 110 / 41 297 | **9.9 / 4 941** |
-| mixed | 105 / 45 998 | 125 / 50 289 | **10.3 / 5 137** |
-
-`teo` and `menu` lose 1.2–5.0 % of the CPU time to avoidable wakeup latency; Nap v0.6.0 loses 0.3–0.5 %, 4 to 9 times less (and 7 to 10 times less per idle). `teo` and `menu` are indistinguishable from each other here.
-
-> **v0.6.5.** These tables were measured with v0.6.0, whose network had 128 hidden units and 16 features. v0.6.5 uses 32 hidden units and 11 features (see [Network](#network) and [Cost](#cost)), which makes a prediction cheaper but a little less accurate: on held-out recordings the shortfall at a fixed overshoot rate is 16 % higher than with the v0.6.0 network. After online adaptation to a workload of another kind (pretrained on one recording, streamed on another) the difference was 0.2–0.8 points of misclassified idles. The latency and power comparisons above have not been repeated with v0.6.5.
-
-**Measured wakeup latency** (cyclictest, mean over threads, µs; ranges over the measurement sessions)
-
-| | teo | menu | **Nap v0.6.0** |
-|---|---|---|---|
-| 1 ms timer, with background load | 0–1 | 1–4 | **1** |
-| 1.5 ms timer next to it | 8–29 | 8–17 | **4–14** |
-| 4 threads, 500 µs | 1–31 | 1–29 | 1–35 (no difference) |
-
-**Power** is within the measurement noise of `teo` (about ±2 %, interleaved runs): for example 9.4–9.6 W (Nap v0.6.0) against 9.5–10.1 W (`teo`) on the 4-thread cyclictest, 13.5 W against 13.2–13.3 W with the 1 ms timer plus load.
-
-**What this does not show.**
-
-- It is one machine. Nothing here says how Nap behaves on Intel parts with ten C-states or on ARM. The network is state-table independent by construction, but the pretrained prior and the default power ladder come from this machine.
-- The synthetic loads were generated for this study, and the pretrained weights were trained on recordings of the same kinds of loads. Treat the gains as an upper bound for real use.
-- Nap does not make fewer wrong choices on an idle desktop: an earlier build with a different cost function matched `teo`'s `above`/`below` fractions (about 18 % too deep, 9 % too shallow). v0.6.0 deliberately spends more time in states shallower than ideal (hundreds of ms per CPU-second against tens for `teo`) and enters more idles; that is the price of the lower latency, and it showed no measurable power cost here.
-- Each cell is 12 s and two rounds; power differences below about 0.5 W are noise on this machine.
-- On this CPU C2 and C3 draw about the same power at the measured wake rates: with C3 disabled the idle package power was not higher (8.6 W against 9.2 W, three rounds under `teo`). Deep states buy little here, which is part of why a latency-first budget costs no measurable power. On CPUs where deeper states save real power the trade will look different, and it is untested.
-
-## How It Works
-
-```
- raw signals ──► 11 features ──► network ──► P(idle ≥ t) on a time grid ──┐
- (timer, history, busy period,     (online-trained)                        │
-  wake sources, tick)                                                      ▼
-                    budget_ppm ──► per-CPU controller ──► λ ──► choose (state, stop tick)
-                                                                  minimising E + λ·L
+```sh
+cd /path/to/linux
+patch -p1 < /path/to/nap/patches/stable/0001-6.12.74-nap-v0.7.0.patch
 ```
 
-### Features (11)
+To switch at run time instead:
 
-| # | feature | kind |
+```sh
+echo nap | sudo tee /sys/devices/system/cpu/cpuidle/current_governor
+```
+
+## How it works
+
+**The choice.** A deep idle state saves more power but takes longer to wake
+from, and going in and out costs energy. It pays only if the CPU stays idle
+long enough, and nobody knows how long that will be.
+
+![Light or deep sleep](doc/intro-depth.svg)
+
+**What ends an idle.** The CPU's own timer is known in advance. A device
+interrupt, or another CPU waking a task here, is a surprise. Nap predicts
+only the surprises: for each source, how likely the next one is at each
+moment, from how long ago the last one came.
+
+![What ends a sleep](doc/intro-wakeups.svg)
+
+**Which delays count.** A slow wakeup matters only when a user's program is
+waiting for it: a keystroke, a network reply, a frame. Nap learns, for each
+kind of wakeup, how often a user task runs right after it, and counts the
+delay only in that share.
+
+![The delay counts only when a user's program waits](doc/intro-user.svg)
+
+**Plans.** Nap chooses among a few plans: a state; a shallow state that goes
+deeper after a while (*promotion*); a deep state woken at a fixed interval so
+its exit stays short (*refresh*). For each plan a table holds the energy and
+the delay if the idle ends at a given time. Nap weighs the table by the
+prediction and takes the cheapest plan.
+
+![From the prediction to the choice](doc/intro-choice.svg)
+
+**Known timers.** Before the CPU's own timer, Nap can leave a deep state a
+little early and poll for the rest, so the program finds the CPU awake
+(*prewake*). It does so only when polling is cheaper than the wait.
+
+**Tables.** Without a calibration Nap builds the tables at boot from the
+driver's exit latencies and target residencies, then learns the real exit
+delays as it runs. A calibration of the machine (power and wakeup times
+measured, loaded through sysfs) makes them more precise.
+
+## Power profiles
+
+`power_profile` sets the weight of a µs of waiting against the driver's own
+scale of energy, so a profile means the same on a phone and on a server.
+
+| profile | weight | used by `auto` |
 |---|---|---|
-| 0 | log2(time to next timer) | time |
-| 1–5 | log2(last five idle lengths) | time |
-| 6 | log2(length of the last busy period) | time |
-| 7 | log2(next timer / next tick) | dense |
-| 8 | busy CPUs | dense |
-| 9–10 | wake sources of the last wakeup: device IRQ, local timer | dense |
+| `performance` | 57 | on mains power, or with no power-supply device (desktops) |
+| `balanced` | 3 | |
+| `powersave` | 2.1 | on battery |
 
-The local-timer wake source is x86-only and meant to be fed as its training mean on other architectures (the weights were trained with it dropped out). Nap builds for x86-64 only today; this is the seam for a port.
+![Which plan wins](doc/decision.svg)
 
-v0.6.1 and earlier also used the sixth idle length, the number of interrupts during the busy period, call-function IPIs as a wake source, and the number of wakeups on all CPUs in the last 50 µs and 1 ms. They were left out in v0.6.5: the first three change the held-out shortfall by less than 0.5 %, and the system-wide wakeup counts (3 % together) needed a shared 128-entry timestamp ring that every CPU wrote and every select scanned, which cost 230–300 ns per idle on 8–16 CPUs. Only the number of idle CPUs is still shared (one counter).
+*The best plan as surprises come more or less often. A higher weight keeps
+the CPU shallow longer, and polls for the most frequent surprises.*
 
-### Network
+## Measured performance
 
-The seven **time features** enter through a piecewise-linear embedding: 16 knots one octave apart (2^9 … 2^24 ns), the two knots around the value are mixed with linear weights. This lets the first layer represent sharp thresholds in time, which a plain linear layer cannot. The four dense features are standardised.
+Three machines, each on its own kernel, Nap loaded as a module and switched
+at run time against `teo`:
 
-| Part | Shape | Parameters |
-|---|---|---|
-| Time-feature embedding tables | 7 features × 16 knots × 32 hidden | 3 584 |
-| Dense-feature rows | 4 features × 32 hidden | 128 |
-| Hidden bias | 32 (ReLU) | 32 |
-| Output weights | 32 × 16 (sigmoid): `P(idle ≥ 2^(9+g) ns)` | 512 |
-| Output bias | 16 | 16 |
-| **Total** | | **4 272** |
+- AMD Ryzen AI Max+ 395 (Zen 5, 16 cores / 32 threads), `acpi_idle`;
+- Intel Core i5-10210Y (Comet Lake-Y, 4 cores / 8 threads), `intel_idle`;
+- Intel Coffee Lake Refresh (8 cores / 16 threads), `intel_idle`.
 
-That is 17 KB of float32 weights per CPU (each CPU learns its own copy), 18 KB with its state: it fits in an L1 data cache. An idle touches only 18 of the 116 first-layer rows, so a forward pass is about 1 100 multiply-adds and a learning step about 1 600. Forward pass ≈ 50 ns, learning step ≈ 80 ns (boot self-test, AVX2; 38 and 70 ns with AVX-512).
+Loads of 20 s: *idle*; *timer*, `cyclictest -m -p 90 -t 4 -i 500`; *bursty*,
+`stress-ng --cpu 2 --cpu-load 15` with `cyclictest -t 2 -i 1000` on other
+CPUs. Two rounds, the governors in a shuffled order each round, Nap against
+the `teo` of the same session. Power is the RAPL package counter over the
+run. Medians below; every round is in
+[`doc/results-v0.7.0.json`](doc/results-v0.7.0.json).
 
-The open-ended last bin uses the training-data mean (65.5 ms) as its representative time. Idles are labelled by the grid thresholds they reach; labels the tick makes unknowable are masked.
+**Out of the box** (the driver's tables). Mean delay in µs, power in W, Nap / `teo`:
 
-### Decision
+| machine | load | balanced: delay | balanced: power | performance: delay | performance: power |
+|---|---|---:|---:|---:|---:|
+| Zen 5 | idle | | 10.51 / 10.35 | | 10.56 / 10.40 |
+| | timer | 4.6 / 9.6 | 11.50 / 11.21 | 5.9 / 9.5 | 11.89 / 11.10 |
+| | bursty | 10.8 / 9.5 | 12.13 / 11.78 | 9.2 / 9.5 | 12.05 / 11.68 |
+| Comet Lake-Y | idle | | 0.48 / 0.48 | | 0.73 / 0.46 |
+| | timer | 33 / 87 | 2.94 / 3.28 | 19 / 99 | 4.12 / 3.15 |
+| | bursty | 45 / 99 | 4.34 / 4.83 | 24 / 94 | 4.18 / 4.09 |
+| Coffee Lake Refresh | idle | | 7.32 / 7.31 | | 7.32 / 7.31 |
+| | timer | 34 / 54 | 7.39 / 7.34 | 17 / 52 | 7.43 / 7.34 |
+| | bursty | 36 / 62 | 7.35 / 7.30 | 16 / 54 | 7.33 / 7.32 |
 
-The output gives a distribution over the idle length. For each candidate (state, stop the tick or not) Nap integrates over it:
+**With a calibration** the mean delay was 2.3–7.9× shorter than `teo`'s, at
+−22 % to +6 % power. The calibration kit is not in this repository.
 
-- **E**, the expected energy: relative per-state powers (`power_milli`, default a generic ladder), break-even from `target_residency`, and the cost of stopping and restarting the tick.
-- **L**, the expected avoidable wakeup latency: for every idle length, `exit_latency` of the candidate minus `exit_latency` of the deepest state whose `target_residency` fits it (never below zero). With the tick kept, the last piece of the idle is judged.
+![Nap with calibrated tables against teo](doc/perf-cal.svg)
 
-It picks the candidate with the lowest `E + λ·L`. The tick is never stopped when the next timer is closer than one tick: nothing can be saved, and the slow tick restart delays the wakeup. PM QoS limits and disabled states are honoured as before. When no C-state can pay off within the predicted sleep, POLL is returned without running the network.
+![What Nap buys and pays against teo](doc/tradeoff.svg)
 
-### Budget controller
+*Every comparison at once: how many times shorter the mean delay (up)
+against how much more power (right). Above the line Nap is faster, left of
+it Nap uses less power.*
 
-Per CPU, the share of the time lost to avoidable latency (an EWMA of the latency over an EWMA of the cycle time, busy period plus idle) is compared with `budget_ppm`: above 105 % of it λ rises by 2 %, below it λ falls by 2 %.
+## The model
 
-### Learning
+For the full derivation see `drivers/cpuidle/governors/nap/README.md` in the
+patch.
 
-One SGD step per idle on the masked cross-entropy of the grid outputs (learning rate 0.02). The weights start from a pretrained prior (trained offline on ten recordings of different loads from one machine and bundled with the patch); `reset_weights` returns to it. After about 8 s (2 000 idles of a CPU) a good part of the mismatch between the prior and the actual workload is gone; it takes minutes to settle.
+```mermaid
+flowchart LR
+  IN["at idle entry:<br/>time since each source<br/>last arrived, timer,<br/>recent history"] --> H["arrival rate of each source<br/>(learned histogram ×<br/>learned correction)"]
+  H --> Q["q_b: chance the first surprise<br/>comes in time bin b<br/>q_T: the timer comes first"]
+  T["tables E, X per plan and bin<br/>(from the driver or a calibration;<br/>exit delays learned)"] --> J
+  Q --> J["J(plan) for every plan"]
+  U["u: share of wakeups<br/>a user task waits for"] --> J
+  J --> OUT["cheapest plan:<br/>state, promotion, refresh,<br/>prewake"]
+```
 
-### SIMD
+```mermaid
+sequenceDiagram
+  participant K as scheduler
+  participant N as Nap
+  participant C as CPU
+  K->>N: idle entry
+  N->>N: learn from the period that just ended
+  N->>N: predict, cost every plan, take the cheapest
+  N->>C: enter the plan's first state
+  opt promotion, refresh or prewake
+    C-->>N: Nap's own timer fires
+    N->>C: go deeper, refresh, or poll until the timer
+  end
+  C-->>K: interrupt, remote wakeup or timer
+  K-->>N: does a user task run next?
+```
 
-Scalar, SSE2, AVX2+FMA and AVX-512 versions share one template and run on the same data layout; `max_simd=scalar|sse2|avx2|avx512` caps the level. At boot each level is checked against the offline model and against the scalar reference, and a level that disagrees is never used. All floating-point code is compiled separately and wrapped in `kernel_fpu_begin()` / `kernel_fpu_end()`. Building needs GCC 12 or later, or clang.
+**Cost of a plan.** With $q_b$ the chance that the first surprise comes in
+time bin $b$, $q_T$ the chance that the timer comes first, $E$ and $X$ the
+plan's energy and exit delay from the tables, $u$ the share of wakeups a
+user task waits for, and $\lambda$ the price of a µs of waiting (the
+profile's weight times the tables' unit):
 
-### Cost
+$$
+J(\text{plan}) \;=\; \sum_b q_b\,\bigl(E_b + \lambda\,u\,X_b\bigr) \;+\; q_T\,\bigl(E_T + \lambda\,u_T\,X_T\bigr)
+$$
 
-Measured on a Ryzen 7 7840HS, AVX2, with the governor's sources compiled for user space and run over recorded idles: one select that takes the network path (features, network, decision, and the learning step of the previous idle) takes about 0.32 µs, against about 1.0 µs for v0.6.1 (128 hidden units, 16 features, wake ring). Of the 0.32 µs, forward plus learning are 0.13 µs; the rest is the features, the sigmoids and the decision, which folds the bin probabilities into a few sums once so that every (state, tick) candidate costs O(states). Idles shorter than the shallowest sleep state's target residency skip all of it and return POLL. The only state shared between CPUs is the counter of idle CPUs: 12–45 ns per idle for 1–16 CPUs, against 120–300 ns for the former counters, ring and scan. Each select disturbs about 5 KB of cache lines instead of 22 KB.
+The tables do not depend on the prediction or on $\lambda$, so each plan
+costs one dot product of 27 numbers.
+
+**Prediction.** Each source $s$ (device interrupts, remote wakeups) has an
+arrival rate $h_s$ by its age $a_s$, the time since it last arrived, scaled
+by a correction $c$ learned online from what is known at entry:
+
+$$
+h_s(t) = r_s(a_s + t)\,e^{\,c_s(t)},\qquad
+q_b = e^{-H_{<b}} - e^{-H_{\le b}}
+$$
+
+where $H$ is the integral of $\sum_s h_s$ up to that bin. Timers are not
+predicted: a period that a timer ends only says that nothing arrived before
+it. Learning maximises the likelihood of what was observed.
+
+![Predicting only the surprises](doc/prediction.svg)
+
+*Counting timers as arrivals, as predicting "the idle length" does, is the
+largest error.*
+
+**Prewake.** With the exit delay $X$ at the timer and $P$ the cost of
+polling, waking a lead $l$ early costs $P\,\mathbb{E}[(l-X)^+] + \lambda
+u_T\,\mathbb{E}[(X-l)^+]$, least where $\Pr(X > l) = P / (P + \lambda u_T)$.
+
+![Waking early for a known timer](doc/prewake.svg)
+
+**Cost.** About 0.18 µs to plan and 0.10 µs to learn per idle entry (AVX2,
+measured in user space on a Ryzen 7 7840HS).
 
 ## Tunables
 
 Under `/sys/devices/system/cpu/nap/`:
 
-| File | Default | Description |
+| file | default | meaning |
 |---|---|---|
-| `version`, `simd`, `stats` | read-only | Version, active SIMD level, counters: selects, overshoot, `avoidable_wake_latency_ns` (also per select), learn count, stop-tick count, entries per state |
-| `budget_ppm` | `4000` | Share of the time (ppm) a CPU may lose to avoidable wakeup latency. Lower = more responsive, more power |
-| `max_simd` | highest supported | `scalar` / `sse2` / `avx2` / `avx512` |
-| `learning_rate` | `20` | In thousandths (20 = 0.02) |
-| `learn` | `1` | `0` freezes the weights |
-| `power_milli` | `1000,500,200,50,30,20,14,10,7,5` | Relative power per state, shallowest first. Machine dependent |
-| `tick_stop_cost_ns`, `tick_wake_cost_ns` | `3000`, `5000` | Energy cost of stopping the tick and of a tick wakeup |
-| `weights`, `weights_cpu` | root only | Dump / load the weights of a CPU (or of all) |
-| `reset_weights` | write-only | Back to the built-in model (`all` or a cpulist) |
-| `reset_stats` | write-only | Clear the counters |
+| `power_profile` | `auto` | `performance`, `balanced`, `powersave` or `auto` |
+| `latency_weight_{performance,balanced,powersave}_milli` | 57143, 3000, 2143 | each profile's weight × 1000 |
+| `correction` | `linear` | `linear`, `nn` or `none` |
+| `prewake` | 1 | 0: never leave a state before the timer |
+| `tables` | from the driver | load calibrated tables |
+| `structure`, `latency`, `stats` | | states and plans, learned exit delays, counters |
+| `max_simd` | highest passing | `scalar`, `sse2`, `avx2`, `avx512` |
 
-## Keeping what it learned
+The full list is in the in-tree README.
 
-What the network has learned survives re-enabling a CPU (hotplug, suspend, governor switch) and can be saved across reboots:
+## Tools
 
-- `/sys/devices/system/cpu/nap/weights` dumps (read) or loads (write) the weights of the CPU chosen in `weights_cpu`. The kernel rejects a blob with a wrong header, checksum or shape (dumps made by v0.6.1 and earlier have another shape: 16 features and 128 hidden units), or with a NaN, an infinity or a weight of 1024 or more.
-- `tools/napctl` exports, imports, inspects and averages them and keeps them in `/var/lib/nap`; `nap-state.service` restores them at boot and saves them at shutdown, and a timer saves every 30 minutes. A state file from another machine (CPU model or idle-state table), or made by a nap with another network shape, is ignored with a message unless forced; the built-in model stays.
-- `tools/napviz.html` is a single-file viewer: weight histograms, the embedding curves, predictions and decisions for conditions you set, and a side-by-side comparison of two dumps. Open it in a browser and drop a dump on it.
-
-## Installation
-
-Nap is delivered as a kernel patch. Apply the patch for your kernel version from the `patches/` directory and enable `CONFIG_CPU_IDLE_GOV_NAP=y`:
-
-```sh
-cd /path/to/linux
-patch -p1 < /path/to/nap/patches/stable/<kernel-version>-nap-<version>.patch
-```
-
-### Activate
-
-Add the boot parameter:
-
-```
-cpuidle.governor=nap
-```
-
-Or switch at runtime:
-
-```sh
-echo nap | sudo tee /sys/devices/system/cpu/cpuidle/current_governor
-```
+`tools/` is for v0.6.x (it saves the network weights v0.7 no longer has).
